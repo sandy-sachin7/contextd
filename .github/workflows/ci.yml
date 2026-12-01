@@ -96,7 +96,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Cache Q8 ONNX model
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/share/contextd/models
           key: contextd-model-all-minilm-l6-v2-q8-v1
