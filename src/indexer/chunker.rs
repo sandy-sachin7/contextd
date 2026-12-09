@@ -104,10 +104,54 @@ pub fn chunk_rust(content: &str) -> Result<Vec<Chunk>> {
     chunk_rust_with_limits(content, DEFAULT_MAX_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP)
 }
 
+fn extract_symbol_name(node: tree_sitter::Node<'_>, content: &str) -> Option<String> {
+    if let Some(name_node) = node.child_by_field_name("name") {
+        let s = content[name_node.start_byte()..name_node.end_byte()].trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(type_node) = node.child_by_field_name("type") {
+        let s = content[type_node.start_byte()..type_node.end_byte()].trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(decl) = node.child_by_field_name("declaration") {
+        return extract_symbol_name(decl, content);
+    }
+    if let Some(def) = node.child_by_field_name("definition") {
+        return extract_symbol_name(def, content);
+    }
+    None
+}
+
+fn build_symbol_metadata(symbol: Option<&str>, kind: &str, parent: Option<&str>) -> Option<String> {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "kind".to_string(),
+        serde_json::Value::String(kind.to_string()),
+    );
+    if let Some(s) = symbol {
+        obj.insert(
+            "symbol".to_string(),
+            serde_json::Value::String(s.to_string()),
+        );
+    }
+    if let Some(p) = parent {
+        obj.insert(
+            "parent".to_string(),
+            serde_json::Value::String(p.to_string()),
+        );
+    }
+    Some(serde_json::Value::Object(obj).to_string())
+}
+
 fn collect_rust_items(
     node: tree_sitter::Node<'_>,
     content: &str,
     max_chars: usize,
+    parent: Option<&str>,
     chunks: &mut Vec<Chunk>,
 ) {
     let mut cursor = node.walk();
@@ -139,6 +183,7 @@ fn collect_rust_items(
             let chunk_start = pending_prefix_start.unwrap_or(child.start_byte());
             let chunk_end = child.end_byte();
             let chunk_content = &content[chunk_start..chunk_end];
+            let symbol = extract_symbol_name(child, content);
 
             // For large `impl` or inline `mod` blocks, descend into the body so each method/item
             // becomes its own semantic chunk instead of being sliced blindly at arbitrary offsets.
@@ -146,7 +191,7 @@ fn collect_rust_items(
             {
                 if let Some(body) = child.child_by_field_name("body") {
                     let before_len = chunks.len();
-                    collect_rust_items(body, content, max_chars, chunks);
+                    collect_rust_items(body, content, max_chars, symbol.as_deref(), chunks);
                     if chunks.len() > before_len {
                         pending_prefix_start = None;
                         continue;
@@ -158,7 +203,7 @@ fn collect_rust_items(
                 start: chunk_start as u64,
                 end: chunk_end as u64,
                 content: chunk_content.to_string(),
-                metadata: None,
+                metadata: build_symbol_metadata(symbol.as_deref(), kind, parent),
             });
 
             pending_prefix_start = None;
@@ -182,13 +227,70 @@ pub fn chunk_rust_with_limits(
         .ok_or_else(|| anyhow!("Failed to parse Rust code"))?;
     let root_node = tree.root_node();
     let mut chunks = Vec::new();
-    collect_rust_items(root_node, content, max_chars, &mut chunks);
+    collect_rust_items(root_node, content, max_chars, None, &mut chunks);
 
     if chunks.is_empty() && !content.trim().is_empty() {
         return chunk_text_with_limits(content, max_chars, overlap);
     }
 
     Ok(enforce_chunk_budget(chunks, max_chars, overlap))
+}
+
+fn collect_python_items(
+    node: tree_sitter::Node<'_>,
+    content: &str,
+    max_chars: usize,
+    parent: Option<&str>,
+    chunks: &mut Vec<Chunk>,
+) {
+    let mut cursor = node.walk();
+    let mut pending_prefix_start: Option<usize> = None;
+
+    for child in node.children(&mut cursor) {
+        let kind = child.kind();
+        if kind == "comment" {
+            if pending_prefix_start.is_none() {
+                pending_prefix_start = Some(child.start_byte());
+            }
+            continue;
+        }
+
+        if matches!(
+            kind,
+            "function_definition" | "class_definition" | "decorated_definition"
+        ) {
+            let chunk_start = pending_prefix_start.unwrap_or(child.start_byte());
+            let chunk_end = child.end_byte();
+            let chunk_content = &content[chunk_start..chunk_end];
+            let inner = if kind == "decorated_definition" {
+                child.child_by_field_name("definition").unwrap_or(child)
+            } else {
+                child
+            };
+            let symbol = extract_symbol_name(inner, content);
+
+            if inner.kind() == "class_definition" && chunk_content.chars().count() > max_chars {
+                if let Some(body) = inner.child_by_field_name("body") {
+                    let before_len = chunks.len();
+                    collect_python_items(body, content, max_chars, symbol.as_deref(), chunks);
+                    if chunks.len() > before_len {
+                        pending_prefix_start = None;
+                        continue;
+                    }
+                }
+            }
+
+            chunks.push(Chunk {
+                start: chunk_start as u64,
+                end: chunk_end as u64,
+                content: chunk_content.to_string(),
+                metadata: build_symbol_metadata(symbol.as_deref(), inner.kind(), parent),
+            });
+            pending_prefix_start = None;
+        } else {
+            pending_prefix_start = None;
+        }
+    }
 }
 
 /// Semantic chunking for Python using Tree-sitter
@@ -210,28 +312,106 @@ pub fn chunk_python_with_limits(
         .ok_or_else(|| anyhow!("Failed to parse Python code"))?;
     let root_node = tree.root_node();
     let mut chunks = Vec::new();
-    let mut cursor = root_node.walk();
-
-    for child in root_node.children(&mut cursor) {
-        let kind = child.kind();
-        if matches!(
-            kind,
-            "function_definition" | "class_definition" | "decorated_definition"
-        ) {
-            chunks.push(Chunk {
-                start: child.start_byte() as u64,
-                end: child.end_byte() as u64,
-                content: content[child.start_byte()..child.end_byte()].to_string(),
-                metadata: None,
-            });
-        }
-    }
+    collect_python_items(root_node, content, max_chars, None, &mut chunks);
 
     if chunks.is_empty() && !content.trim().is_empty() {
         return chunk_text_with_limits(content, max_chars, overlap);
     }
 
     Ok(enforce_chunk_budget(chunks, max_chars, overlap))
+}
+
+fn collect_js_ts_items(
+    node: tree_sitter::Node<'_>,
+    content: &str,
+    max_chars: usize,
+    is_typescript: bool,
+    parent: Option<&str>,
+    chunks: &mut Vec<Chunk>,
+) {
+    let mut cursor = node.walk();
+    let mut pending_prefix_start: Option<usize> = None;
+
+    for child in node.children(&mut cursor) {
+        let kind = child.kind();
+        if kind == "comment" {
+            if pending_prefix_start.is_none() {
+                pending_prefix_start = Some(child.start_byte());
+            }
+            continue;
+        }
+
+        let is_item = if is_typescript {
+            matches!(
+                kind,
+                "function_declaration"
+                    | "class_declaration"
+                    | "interface_declaration"
+                    | "type_alias_declaration"
+                    | "enum_declaration"
+                    | "export_statement"
+                    | "lexical_declaration"
+                    | "method_definition"
+            )
+        } else {
+            matches!(
+                kind,
+                "function_declaration"
+                    | "class_declaration"
+                    | "export_statement"
+                    | "lexical_declaration"
+                    | "expression_statement"
+                    | "method_definition"
+            )
+        };
+
+        if is_item {
+            if !is_typescript
+                && kind == "expression_statement"
+                && child.end_byte() - child.start_byte() < 50
+            {
+                pending_prefix_start = None;
+                continue;
+            }
+            let chunk_start = pending_prefix_start.unwrap_or(child.start_byte());
+            let chunk_end = child.end_byte();
+            let chunk_content = &content[chunk_start..chunk_end];
+            let inner = if kind == "export_statement" {
+                child.child_by_field_name("declaration").unwrap_or(child)
+            } else {
+                child
+            };
+            let symbol = extract_symbol_name(inner, content);
+
+            if inner.kind() == "class_declaration" && chunk_content.chars().count() > max_chars {
+                if let Some(body) = inner.child_by_field_name("body") {
+                    let before_len = chunks.len();
+                    collect_js_ts_items(
+                        body,
+                        content,
+                        max_chars,
+                        is_typescript,
+                        symbol.as_deref(),
+                        chunks,
+                    );
+                    if chunks.len() > before_len {
+                        pending_prefix_start = None;
+                        continue;
+                    }
+                }
+            }
+
+            chunks.push(Chunk {
+                start: chunk_start as u64,
+                end: chunk_end as u64,
+                content: chunk_content.to_string(),
+                metadata: build_symbol_metadata(symbol.as_deref(), inner.kind(), parent),
+            });
+            pending_prefix_start = None;
+        } else {
+            pending_prefix_start = None;
+        }
+    }
 }
 
 /// Semantic chunking for JavaScript/JSX using Tree-sitter
@@ -253,30 +433,7 @@ pub fn chunk_javascript_with_limits(
         .ok_or_else(|| anyhow!("Failed to parse JavaScript code"))?;
     let root_node = tree.root_node();
     let mut chunks = Vec::new();
-    let mut cursor = root_node.walk();
-
-    for child in root_node.children(&mut cursor) {
-        let kind = child.kind();
-        if matches!(
-            kind,
-            "function_declaration"
-                | "class_declaration"
-                | "export_statement"
-                | "lexical_declaration"
-                | "expression_statement"
-        ) {
-            if kind == "expression_statement" && child.end_byte() - child.start_byte() < 50 {
-                continue;
-            }
-
-            chunks.push(Chunk {
-                start: child.start_byte() as u64,
-                end: child.end_byte() as u64,
-                content: content[child.start_byte()..child.end_byte()].to_string(),
-                metadata: None,
-            });
-        }
-    }
+    collect_js_ts_items(root_node, content, max_chars, false, None, &mut chunks);
 
     if chunks.is_empty() && !content.trim().is_empty() {
         return chunk_text_with_limits(content, max_chars, overlap);
@@ -299,28 +456,7 @@ fn chunk_ts_with_language(
         .ok_or_else(|| anyhow!("Failed to parse TypeScript/TSX code"))?;
     let root_node = tree.root_node();
     let mut chunks = Vec::new();
-    let mut cursor = root_node.walk();
-
-    for child in root_node.children(&mut cursor) {
-        let kind = child.kind();
-        if matches!(
-            kind,
-            "function_declaration"
-                | "class_declaration"
-                | "interface_declaration"
-                | "type_alias_declaration"
-                | "enum_declaration"
-                | "export_statement"
-                | "lexical_declaration"
-        ) {
-            chunks.push(Chunk {
-                start: child.start_byte() as u64,
-                end: child.end_byte() as u64,
-                content: content[child.start_byte()..child.end_byte()].to_string(),
-                metadata: None,
-            });
-        }
-    }
+    collect_js_ts_items(root_node, content, max_chars, true, None, &mut chunks);
 
     if chunks.is_empty() && !content.trim().is_empty() {
         return chunk_text_with_limits(content, max_chars, overlap);
@@ -382,8 +518,15 @@ pub fn chunk_go_with_limits(content: &str, max_chars: usize, overlap: usize) -> 
     let mut chunks = Vec::new();
     let mut cursor = root_node.walk();
 
+    let mut pending_prefix_start: Option<usize> = None;
     for child in root_node.children(&mut cursor) {
         let kind = child.kind();
+        if kind == "comment" {
+            if pending_prefix_start.is_none() {
+                pending_prefix_start = Some(child.start_byte());
+            }
+            continue;
+        }
         if matches!(
             kind,
             "function_declaration"
@@ -392,12 +535,18 @@ pub fn chunk_go_with_limits(content: &str, max_chars: usize, overlap: usize) -> 
                 | "const_declaration"
                 | "var_declaration"
         ) {
+            let chunk_start = pending_prefix_start.unwrap_or(child.start_byte());
+            let chunk_end = child.end_byte();
+            let symbol = extract_symbol_name(child, content);
             chunks.push(Chunk {
-                start: child.start_byte() as u64,
-                end: child.end_byte() as u64,
-                content: content[child.start_byte()..child.end_byte()].to_string(),
-                metadata: None,
+                start: chunk_start as u64,
+                end: chunk_end as u64,
+                content: content[chunk_start..chunk_end].to_string(),
+                metadata: build_symbol_metadata(symbol.as_deref(), kind, None),
             });
+            pending_prefix_start = None;
+        } else {
+            pending_prefix_start = None;
         }
     }
 

@@ -215,7 +215,7 @@ pub async fn run_with_components(
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.green} {msg}")?);
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
-    let ignore_checkers: Arc<Vec<IgnoreChecker>> = Arc::new(
+    let mut ignore_checkers: Arc<Vec<IgnoreChecker>> = Arc::new(
         config
             .watch
             .paths
@@ -457,6 +457,23 @@ pub async fn run_with_components(
                                 continue;
                             }
 
+                            // Reload ignore rules dynamically if `.gitignore` or `.contextignore` was
+                            // created, modified, OR deleted (must run before the `!path.exists()` branch).
+                            if path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n == ".gitignore" || n == ".contextignore")
+                            {
+                                ignore_checkers = Arc::new(
+                                    config
+                                        .watch
+                                        .paths
+                                        .iter()
+                                        .map(|p| IgnoreChecker::new(p))
+                                        .collect(),
+                                );
+                            }
+
                             if !path.exists() {
                                 schedule_index_path(
                                     path,
@@ -479,7 +496,8 @@ pub async fn run_with_components(
                             }
 
                             if is_dir {
-                                // Dynamically watch newly created non-ignored directories & scan any files inside
+                                // Dynamically watch newly created non-ignored directories & scan asynchronously
+                                // so directory traversal never stalls the main watcher event loop.
                                 if let Err(e) = watcher::watch_dir_tree(&mut debouncer, &path) {
                                     eprintln!("Warning: failed watching new dir {:?}: {}", path, e);
                                 }
@@ -487,69 +505,84 @@ pub async fn run_with_components(
                                 let scan_roots = canonical_watch_roots.clone();
                                 let scan_excluded = excluded.clone();
                                 let scan_checkers = ignore_checkers.clone();
-                                let discovered = tokio::task::spawn_blocking(move || {
-                                    let mut files = Vec::new();
-                                    let walker = WalkBuilder::new(&scan_dir)
-                                        .standard_filters(true)
-                                        .add_custom_ignore_filename(".contextignore")
-                                        .filter_entry(|entry| {
-                                            if entry.depth() == 0 {
-                                                return true;
-                                            }
-                                            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-                                            {
-                                                if let Some(name) = entry.file_name().to_str() {
-                                                    if is_default_ignored_dir_name(name) {
-                                                        return false;
+                                let scan_coord = coordinator.clone();
+                                let scan_sem = semaphore.clone();
+                                let scan_cfg = config.clone();
+                                let scan_db = db.clone();
+                                let scan_emb = embedder.clone();
+                                let scan_warned = plugin_warned.clone();
+                                tokio::spawn(async move {
+                                    let log_dir = scan_dir.clone();
+                                    let roots_for_walk = scan_roots.clone();
+                                    let discovered = tokio::task::spawn_blocking(move || {
+                                        let mut files = Vec::new();
+                                        let walker = WalkBuilder::new(&scan_dir)
+                                            .standard_filters(true)
+                                            .add_custom_ignore_filename(".contextignore")
+                                            .filter_entry(|entry| {
+                                                if entry.depth() == 0 {
+                                                    return true;
+                                                }
+                                                if entry
+                                                    .file_type()
+                                                    .map(|ft| ft.is_dir())
+                                                    .unwrap_or(false)
+                                                {
+                                                    if let Some(name) = entry.file_name().to_str() {
+                                                        if is_default_ignored_dir_name(name) {
+                                                            return false;
+                                                        }
                                                     }
                                                 }
+                                                true
+                                            })
+                                            .build();
+                                        for entry in walker.flatten() {
+                                            if entry
+                                                .file_type()
+                                                .map(|kind| kind.is_symlink())
+                                                .unwrap_or(false)
+                                            {
+                                                continue;
                                             }
-                                            true
-                                        })
-                                        .build();
-                                    for entry in walker.flatten() {
-                                        if entry
-                                            .file_type()
-                                            .map(|kind| kind.is_symlink())
-                                            .unwrap_or(false)
-                                        {
-                                            continue;
+                                            let p = normalize_path(entry.path());
+                                            if is_under_watch_root(&p, &roots_for_walk)
+                                                && p.is_file()
+                                                && !scan_excluded.matches(&p)
+                                                && !is_default_excluded(&p, false)
+                                                && !scan_checkers
+                                                    .iter()
+                                                    .any(|c| c.is_ignored(&p, false))
+                                            {
+                                                files.push(p);
+                                            }
                                         }
-                                        let p = normalize_path(entry.path());
-                                        if is_under_watch_root(&p, &scan_roots)
-                                            && p.is_file()
-                                            && !scan_excluded.matches(&p)
-                                            && !is_default_excluded(&p, false)
-                                            && !scan_checkers.iter().any(|c| c.is_ignored(&p, false))
-                                        {
-                                            files.push(p);
+                                        files
+                                    })
+                                    .await;
+                                    match discovered {
+                                        Ok(files) => {
+                                            for p in files {
+                                                schedule_index_path(
+                                                    p,
+                                                    scan_coord.clone(),
+                                                    scan_sem.clone(),
+                                                    scan_cfg.clone(),
+                                                    scan_db.clone(),
+                                                    scan_emb.clone(),
+                                                    scan_warned.clone(),
+                                                    scan_roots.clone(),
+                                                );
+                                            }
                                         }
-                                    }
-                                    files
-                                })
-                                .await;
-                                match discovered {
-                                    Ok(files) => {
-                                        for p in files {
-                                            schedule_index_path(
-                                                p,
-                                                coordinator.clone(),
-                                                semaphore.clone(),
-                                                config.clone(),
-                                                db.clone(),
-                                                embedder.clone(),
-                                                plugin_warned.clone(),
-                                                canonical_watch_roots.clone(),
+                                        Err(err) => {
+                                            eprintln!(
+                                                "Warning: directory scan task failed for {:?}: {}",
+                                                log_dir, err
                                             );
                                         }
                                     }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "Warning: directory scan task failed for {:?}: {}",
-                                            path, err
-                                        );
-                                    }
-                                }
+                                });
                                 continue;
                             }
 

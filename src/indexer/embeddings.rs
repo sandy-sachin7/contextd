@@ -153,8 +153,10 @@ impl Embedder {
             ..Default::default()
         }));
 
+        // Cap intra-op threads to 4 and inter-op threads to 1 to bound ONNX Runtime
+        // per-thread memory arenas without hurting small micro-batch throughput.
         let intra_threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
+            .map(|n| n.get().clamp(1, 4))
             .unwrap_or(2);
 
         ort_environment()?;
@@ -164,6 +166,8 @@ impl Embedder {
             .map_err(|e| anyhow!("ONNX optimization level failed: {}", e))?
             .with_intra_threads(intra_threads)
             .map_err(|e| anyhow!("ONNX intra-threads config failed: {}", e))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("ONNX inter-threads config failed: {}", e))?
             .commit_from_file(&model_path)
             .map_err(|e| anyhow!("Failed to load ONNX model {:?}: {}", model_path, e))?;
 
