@@ -170,6 +170,7 @@ pub async fn handle_query(config: &Config, query: &str, cli_opts: QueryCliOption
     };
     let emit_json = cli_opts.json;
     let storage_cfg = config.storage.clone();
+    let watch_roots = config.watch.paths.clone();
     let query_owned = query.to_string();
     let limit = cli_opts.limit.clamp(1, 100);
     let context_lines = cli_opts.context_lines.min(20);
@@ -192,7 +193,8 @@ pub async fn handle_query(config: &Config, query: &str, cli_opts: QueryCliOption
 
         if mode == "fts" {
             let spec = crate::indexer::embeddings::lookup_model_spec(&storage_cfg.model_type)?;
-            let db = Database::open(&storage_cfg.db_path, spec.expected_dim, spec.id)?;
+            let db = Database::open(&storage_cfg.db_path, spec.expected_dim, spec.id)?
+                .with_allowed_roots(watch_roots);
             return db.search_chunks_fts(&query_owned, &options);
         }
 
@@ -201,7 +203,8 @@ pub async fn handle_query(config: &Config, query: &str, cli_opts: QueryCliOption
             &storage_cfg.db_path,
             embedder.embedding_dim(),
             embedder.model_type(),
-        )?;
+        )?
+        .with_allowed_roots(watch_roots);
         let embedding = embedder.embed_query(&query_owned)?;
 
         if mode == "vector" {

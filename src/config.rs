@@ -97,6 +97,32 @@ pub fn default_db_path() -> PathBuf {
     default_data_dir().join("contextd.db")
 }
 
+/// Derive a deterministic per-workspace SQLite DB path from the canonicalized watch roots
+/// so separate repositories do not pollute a single shared index by default.
+pub fn workspace_db_path(watch_paths: &[PathBuf]) -> PathBuf {
+    let mut roots: Vec<String> = watch_paths
+        .iter()
+        .map(|p| {
+            let expanded = expand_tilde(p);
+            std::fs::canonicalize(&expanded)
+                .unwrap_or(expanded)
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    roots.sort();
+    roots.dedup();
+    let mut hasher = blake3::Hasher::new();
+    for root in &roots {
+        hasher.update(root.as_bytes());
+        hasher.update(b"\0");
+    }
+    let hex = hasher.finalize().to_hex();
+    default_data_dir()
+        .join("workspaces")
+        .join(format!("{}.db", &hex[..16]))
+}
+
 pub fn default_model_path() -> PathBuf {
     default_data_dir().join("models")
 }
@@ -265,6 +291,17 @@ impl Config {
 
         config.apply_env_overrides()?;
         config.expand_paths();
+        // Isolate new workspaces into their own DB file unless an explicit db_path
+        // was configured (via config or CONTEXTD_DB_PATH) or a legacy shared DB exists.
+        let legacy_default = expand_tilde(&default_db_path());
+        if config.storage.db_path == legacy_default
+            && std::env::var("CONTEXTD_DB_PATH")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            && !legacy_default.exists()
+        {
+            config.storage.db_path = workspace_db_path(&config.watch.paths);
+        }
         Ok(config)
     }
 

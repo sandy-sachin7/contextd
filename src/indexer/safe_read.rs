@@ -2,30 +2,78 @@
 use anyhow::anyhow;
 use anyhow::{bail, Context, Result};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+/// A validated `(root, relative)` pair guaranteed to contain only `Component::Normal`
+/// segments beneath an authorized watch root. Can only be constructed through
+/// [`RootedPath::validate`], preventing unguarded filesystem reads.
+#[derive(Debug, Clone)]
+pub struct RootedPath {
+    root: PathBuf,
+    relative: PathBuf,
+}
+
+impl RootedPath {
+    /// Validate that `path` is lexically beneath one of `roots` with no `..` or root jumps.
+    /// Rejects bare filesystem roots (e.g. `/` or `C:\`) so confinement cannot be disabled.
+    pub fn validate(path: &Path, roots: &[PathBuf]) -> Result<Self> {
+        for root in roots {
+            if root.parent().is_none() {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            if relative.as_os_str().is_empty()
+                || relative
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                continue;
+            }
+            return Ok(Self {
+                root: root.clone(),
+                relative: relative.to_path_buf(),
+            });
+        }
+        bail!("path is not beneath a configured watch root")
+    }
+}
+
+/// Open a regular file represented by a validated [`RootedPath`] without following links.
+pub fn open_rooted(rooted: &RootedPath) -> Result<File> {
+    let file = open_beneath(&rooted.root, &rooted.relative)?;
+    let metadata = file.metadata().context("read opened file metadata")?;
+    if !metadata.is_file() {
+        bail!("opened path is not a regular file");
+    }
+    Ok(file)
+}
 
 /// Open a regular file below one of the configured roots without following links.
 pub fn open_file_under_roots(path: &Path, roots: &[PathBuf]) -> Result<File> {
-    for root in roots {
-        let Ok(relative) = path.strip_prefix(root) else {
-            continue;
-        };
-        if relative.as_os_str().is_empty()
-            || relative
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-        {
-            continue;
-        }
+    let rooted = RootedPath::validate(path, roots)?;
+    open_rooted(&rooted)
+}
 
-        let file = open_beneath(root, relative)?;
-        let metadata = file.metadata().context("read opened file metadata")?;
-        if !metadata.is_file() {
-            bail!("opened path is not a regular file");
-        }
-        return Ok(file);
+/// Read a UTF-8 regular file beneath `roots` without following symlinks, capped at `max_bytes`.
+pub fn read_to_string_under_roots(
+    path: &Path,
+    roots: &[PathBuf],
+    max_bytes: u64,
+) -> Result<String> {
+    let rooted = RootedPath::validate(path, roots)?;
+    let file = open_rooted(&rooted)?;
+    let mut buf = String::new();
+    let mut handle = file.take(max_bytes.saturating_add(1));
+    handle
+        .read_to_string(&mut buf)
+        .context("read UTF-8 file beneath watch root")?;
+    if buf.len() as u64 > max_bytes {
+        bail!("file exceeds maximum context read limit of {max_bytes} bytes");
     }
-    bail!("path is not beneath a configured watch root")
+    Ok(buf)
 }
 
 #[cfg(unix)]
@@ -51,11 +99,13 @@ fn open_beneath(root: &Path, relative: &Path) -> Result<File> {
     }
 
     let root_name = cstring(root.as_os_str())?;
-    // SAFETY: `root_name` is a valid NUL-terminated path.
+    // SAFETY: `root_name` is a valid NUL-terminated path. The root itself is an
+    // explicitly configured watch directory (which may live under a symlink like
+    // `/tmp` -> `/private/tmp` on macOS); every component beneath it uses O_NOFOLLOW.
     let root_fd = unsafe {
         libc::open(
             root_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
     if root_fd < 0 {

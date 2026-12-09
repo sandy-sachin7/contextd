@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let storage_cfg = config.storage.clone();
+            let watch_roots = config.watch.paths.clone();
             let (db, embedder): (Database, Arc<dyn TextEmbedder>) =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                     let embedder = Embedder::new(&storage_cfg)?;
@@ -86,7 +87,8 @@ async fn main() -> anyhow::Result<()> {
                         &storage_cfg.db_path,
                         embedder.embedding_dim(),
                         embedder.model_type(),
-                    )?;
+                    )?
+                    .with_allowed_roots(watch_roots);
                     Ok((db, Arc::new(embedder) as Arc<dyn TextEmbedder>))
                 })
                 .await??;

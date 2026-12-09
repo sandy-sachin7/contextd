@@ -150,10 +150,15 @@ pub async fn run(config: Config, exit_on_stdin_eof: bool) -> Result<()> {
 
     // 3. Initialize Storage with dynamic dimension matching the active embedder
     let db_path = config.storage.db_path.clone();
+    let watch_roots = config.watch.paths.clone();
     let emb_dim = embedder.embedding_dim();
     let model_type = embedder.model_type().to_string();
-    let db = tokio::task::spawn_blocking(move || Database::open(&db_path, emb_dim, &model_type))
-        .await??;
+    let db = tokio::task::spawn_blocking(move || {
+        Ok::<Database, anyhow::Error>(
+            Database::open(&db_path, emb_dim, &model_type)?.with_allowed_roots(watch_roots),
+        )
+    })
+    .await??;
     println!("Database initialized at {:?}", config.storage.db_path);
 
     run_with_components(config, db, embedder).await

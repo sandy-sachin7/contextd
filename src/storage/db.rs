@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sqlite_vec::sqlite3_vec_init;
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -253,14 +253,28 @@ pub fn build_fts5_query(query_text: &str) -> Option<String> {
     }
 }
 
-/// Extract context lines around a chunk's byte range from a file on disk.
+/// Maximum file size read when extracting surrounding context lines (4 MiB).
+const MAX_CONTEXT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Extract context lines around a chunk's byte range from a file on disk using
+/// symlink-safe, root-pinned file reads (`safe_read::read_to_string_under_roots`).
+/// Fails closed (returns `None`) if `allowed_roots` is empty or the path escapes.
 fn populate_context_lines(
     file_path: &str,
     start_offset: usize,
     end_offset: usize,
     context_lines: usize,
+    allowed_roots: &[PathBuf],
 ) -> Option<(Option<String>, Option<String>, usize, usize)> {
-    let content = std::fs::read_to_string(file_path).ok()?;
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let content = crate::indexer::safe_read::read_to_string_under_roots(
+        Path::new(file_path),
+        allowed_roots,
+        MAX_CONTEXT_FILE_BYTES,
+    )
+    .ok()?;
     let clamped_start = start_offset.min(content.len());
     let clamped_end = end_offset.min(content.len()).max(clamped_start);
 
@@ -341,12 +355,31 @@ pub struct Database {
     readers: Option<Pool<SqliteConnectionManager>>,
     embedding_dim: usize,
     model_type: String,
+    allowed_roots: Arc<Vec<PathBuf>>,
 }
 
 impl Database {
     /// Open or initialize a database using the default 384-dim `all-minilm-l6-v2` schema.
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::open(path, DEFAULT_EMBEDDING_DIM, DEFAULT_MODEL_TYPE)
+    }
+
+    /// Scope this database handle to the given watch roots so search queries cannot
+    /// leak chunks from other workspaces and context-line reads cannot escape roots.
+    pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        let mut normalized = Vec::with_capacity(roots.len() * 2);
+        for root in roots {
+            if let Ok(canon) = std::fs::canonicalize(&root) {
+                if !normalized.contains(&canon) {
+                    normalized.push(canon);
+                }
+            }
+            if !normalized.contains(&root) {
+                normalized.push(root);
+            }
+        }
+        self.allowed_roots = Arc::new(normalized);
+        self
     }
 
     /// Open or initialize a database with an explicit embedding dimension and model type.
@@ -386,6 +419,7 @@ impl Database {
             readers: None,
             embedding_dim,
             model_type: model_type.to_string(),
+            allowed_roots: Arc::new(Vec::new()),
         };
 
         db.init()?;
@@ -1042,7 +1076,7 @@ impl Database {
         let mut sql_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         sql_params.push(Box::new(fts_query));
 
-        append_file_filters(&mut sql, &mut sql_params, options);
+        append_file_filters(&mut sql, &mut sql_params, options, &self.allowed_roots);
 
         sql.push_str(" ORDER BY fts.rank LIMIT ?");
         sql_params.push(Box::new(limit as i64));
@@ -1101,6 +1135,7 @@ impl Database {
                     res.start_offset as usize,
                     res.end_offset as usize,
                     ctx_lines,
+                    &self.allowed_roots,
                 ) {
                     res.context_before = before;
                     res.context_after = after;
@@ -1476,6 +1511,7 @@ impl Database {
                     res.start_offset as usize,
                     res.end_offset as usize,
                     ctx_lines,
+                    &self.allowed_roots,
                 ) {
                     res.context_before = before;
                     res.context_after = after;
@@ -1509,7 +1545,8 @@ impl Database {
 
         const MAX_FILTERED_KNN_K: usize = 4096;
 
-        let has_file_filters = options.start_time.is_some()
+        let has_file_filters = !self.allowed_roots.is_empty()
+            || options.start_time.is_some()
             || options.end_time.is_some()
             || options.file_types.as_ref().is_some_and(|v| !v.is_empty())
             || options.paths.as_ref().is_some_and(|v| !v.is_empty());
@@ -1590,7 +1627,7 @@ impl Database {
                 sql_params.push(Box::new(cid));
             }
 
-            append_file_filters(&mut sql, &mut sql_params, options);
+            append_file_filters(&mut sql, &mut sql_params, options, &self.allowed_roots);
 
             raw_rows = {
                 let mut stmt = conn.prepare(&sql)?;
@@ -1714,6 +1751,7 @@ impl Database {
                     res.start_offset as usize,
                     res.end_offset as usize,
                     ctx_lines,
+                    &self.allowed_roots,
                 ) {
                     res.context_before = before;
                     res.context_after = after;
@@ -1731,7 +1769,34 @@ fn append_file_filters(
     sql: &mut String,
     sql_params: &mut Vec<Box<dyn rusqlite::ToSql>>,
     options: &SearchOptions,
+    allowed_roots: &[PathBuf],
 ) {
+    if !allowed_roots.is_empty() {
+        // Use case-sensitive `substr(f.path, 1, ?) = ?` instead of `LIKE` because
+        // SQLite `LIKE` is ASCII case-insensitive by default and clashes with `\` on Windows.
+        let non_fs_roots: Vec<&PathBuf> = allowed_roots
+            .iter()
+            .filter(|r| r.parent().is_some())
+            .collect();
+        if !non_fs_roots.is_empty() {
+            let clauses = std::iter::repeat_n(
+                "(f.path = ? OR substr(f.path, 1, ?) = ?)",
+                non_fs_roots.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(" OR ");
+            sql.push_str(&format!(" AND ({})", clauses));
+            for root in non_fs_roots {
+                let root_str = root.to_string_lossy().to_string();
+                let trimmed = root_str.trim_end_matches(std::path::MAIN_SEPARATOR);
+                let prefix = format!("{}{}", trimmed, std::path::MAIN_SEPARATOR);
+                let prefix_char_len = prefix.chars().count() as i64;
+                sql_params.push(Box::new(trimmed.to_string()));
+                sql_params.push(Box::new(prefix_char_len));
+                sql_params.push(Box::new(prefix));
+            }
+        }
+    }
     if let Some(start) = options.start_time {
         sql.push_str(" AND f.last_modified >= ?");
         sql_params.push(Box::new(start as i64));
@@ -2036,7 +2101,9 @@ mod tests {
         let start = content.find("fn target").unwrap() as u64;
         let end = start + "fn target() {\n    42\n}".len() as u64;
 
-        let db = Database::new(":memory:").unwrap();
+        let db = Database::new(":memory:")
+            .unwrap()
+            .with_allowed_roots(vec![dir.path().to_path_buf()]);
         let emb = unit_vec(384, 2);
         db.index_file_chunks(
             &file_path.to_string_lossy(),
@@ -2335,5 +2402,149 @@ mod tests {
         assert_eq!(res[0].file_path, "/repo/src/action.rs");
         assert_eq!(res[1].file_path, "/repo/src/caller.rs");
         assert_eq!(res[2].file_path, "/repo/CHANGELOG.md");
+    }
+
+    #[test]
+    fn test_populate_context_lines_blocks_symlink_escape_and_parent_traversal() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let secret_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_LINE_1\nTOP_SECRET_LINE_2\n").unwrap();
+
+        let legit_file = root_dir.path().join("legit.rs");
+        std::fs::write(&legit_file, "line 1\nfn ok() {}\nline 3\n").unwrap();
+
+        let root_canon = std::fs::canonicalize(root_dir.path()).unwrap();
+        let roots = vec![root_canon.clone()];
+
+        // 1. Legitimate file inside allowed root succeeds.
+        let ok_res = populate_context_lines(
+            &root_canon.join("legit.rs").to_string_lossy(),
+            7,
+            16,
+            1,
+            &roots,
+        );
+        assert!(ok_res.is_some());
+
+        // 2. Empty allowed_roots fails closed.
+        assert!(populate_context_lines(
+            &root_canon.join("legit.rs").to_string_lossy(),
+            7,
+            16,
+            1,
+            &[],
+        )
+        .is_none());
+
+        // 3. Parent traversal (`../`) outside root is rejected.
+        let traversal = format!(
+            "{}/../{}/secret.txt",
+            root_canon.display(),
+            outside_dir.path().file_name().unwrap().to_string_lossy()
+        );
+        assert!(populate_context_lines(&traversal, 0, 10, 1, &roots).is_none());
+
+        // 4. Symlink inside root pointing to outside secret file is rejected.
+        #[cfg(unix)]
+        {
+            let link_path = root_canon.join("escape_link.txt");
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+            assert!(
+                populate_context_lines(&link_path.to_string_lossy(), 0, 10, 1, &roots).is_none(),
+                "Symlink escaping watch root must not leak context lines"
+            );
+        }
+    }
+
+    #[test]
+    fn test_workspace_isolation_prevents_cross_repo_search_leakage() {
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        let path_a = std::fs::canonicalize(repo_a.path())
+            .unwrap()
+            .join("src/auth.rs");
+        let path_b = std::fs::canonicalize(repo_b.path())
+            .unwrap()
+            .join("src/auth.rs");
+
+        let db = Database::new(":memory:")
+            .unwrap()
+            .with_allowed_roots(vec![repo_a.path().to_path_buf()]);
+        let emb = unit_vec(384, 5);
+
+        db.index_file_chunks(
+            &path_a.to_string_lossy(),
+            100,
+            100,
+            40,
+            "h_a",
+            &[ChunkInput {
+                start: 0,
+                end: 40,
+                content: "pub fn verify_token() { /* repo A */ }",
+                embedding: Some(&emb),
+                metadata: None,
+            }],
+        )
+        .unwrap();
+        db.index_file_chunks(
+            &path_b.to_string_lossy(),
+            100,
+            100,
+            40,
+            "h_b",
+            &[ChunkInput {
+                start: 0,
+                end: 40,
+                content: "pub fn verify_token() { /* repo B secret */ }",
+                embedding: Some(&emb),
+                metadata: None,
+            }],
+        )
+        .unwrap();
+
+        let opts = SearchOptions::default();
+        let fts = db.search_chunks_fts("verify_token", &opts).unwrap();
+        let vec_res = db.search_chunks_enhanced(&emb, &opts).unwrap();
+        let hybrid = db
+            .search_chunks_hybrid("verify_token", &emb, &opts)
+            .unwrap();
+
+        assert_eq!(fts.len(), 1);
+        assert_eq!(fts[0].file_path, path_a.to_string_lossy());
+        assert_eq!(vec_res.len(), 1);
+        assert_eq!(vec_res[0].file_path, path_a.to_string_lossy());
+        assert_eq!(hybrid.len(), 1);
+        assert_eq!(hybrid[0].file_path, path_a.to_string_lossy());
+
+        // Case-sensitivity check: `/workspace/repo` must NOT match `/workspace/REPO`.
+        let upper_db = Database::new(":memory:")
+            .unwrap()
+            .with_allowed_roots(vec![PathBuf::from("/workspace/repo")]);
+        upper_db
+            .index_file_chunks(
+                "/workspace/REPO/secret.rs",
+                100,
+                100,
+                30,
+                "h_upper",
+                &[ChunkInput {
+                    start: 0,
+                    end: 30,
+                    content: "pub fn verify_token() {}",
+                    embedding: Some(&emb),
+                    metadata: None,
+                }],
+            )
+            .unwrap();
+        assert!(upper_db
+            .search_chunks_fts("verify_token", &opts)
+            .unwrap()
+            .is_empty());
+        assert!(upper_db
+            .search_chunks_enhanced(&emb, &opts)
+            .unwrap()
+            .is_empty());
     }
 }
