@@ -5,6 +5,11 @@ All notable changes to `contextd` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.1] - 2027-01-02
+
+### Fixed
+- **Clean-Runner Config Test (`src/config.rs`)**: Aligned `test_workspace_config_cannot_set_server_or_storage` with workspace DB isolation when no legacy `contextd.db` exists so `Publish to crates.io` passes on clean CI runners.
+
 ## [4.4.0] - 2027-01-02
 
 ### Security
