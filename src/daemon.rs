@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
@@ -215,14 +215,14 @@ pub async fn run_with_components(
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.green} {msg}")?);
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
-    let mut ignore_checkers: Arc<Vec<IgnoreChecker>> = Arc::new(
+    let ignore_checkers: Arc<RwLock<Arc<Vec<IgnoreChecker>>>> = Arc::new(RwLock::new(Arc::new(
         config
             .watch
             .paths
             .iter()
             .map(|p| IgnoreChecker::new(p))
             .collect(),
-    );
+    )));
 
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut scan_tasks: JoinSet<()> = JoinSet::new();
@@ -233,7 +233,10 @@ pub async fn run_with_components(
     let walker_roots = config.watch.paths.clone();
     let walker_canonical_roots = canonical_watch_roots.clone();
     let walker_excluded = excluded.clone();
-    let walker_ignore_checkers = ignore_checkers.clone();
+    let walker_ignore_checkers = ignore_checkers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
     let walker_handle = tokio::task::spawn_blocking(move || {
         for root in &walker_roots {
@@ -300,6 +303,7 @@ pub async fn run_with_components(
     let (prepared_tx, mut prepared_rx) = mpsc::channel::<PreparedFile>(64);
     let batch_db = db.clone();
     let batch_embedder = embedder.clone();
+    let batch_ignore_checkers = ignore_checkers.clone();
     let batch_pb = pb.clone();
     let consumer_handle = tokio::spawn(async move {
         const INITIAL_SCAN_BATCH_CHUNKS: usize = 128;
@@ -313,13 +317,25 @@ pub async fn run_with_components(
                 let batch = std::mem::take(&mut pending);
                 let files_in_batch = batch.len() as u64;
                 pending_chunks = 0;
-                commit_prepared_batch(batch, batch_db.clone(), batch_embedder.clone()).await;
+                commit_prepared_batch(
+                    batch,
+                    batch_db.clone(),
+                    batch_embedder.clone(),
+                    Some(batch_ignore_checkers.clone()),
+                )
+                .await;
                 batch_pb.inc(files_in_batch);
             }
         }
         if !pending.is_empty() {
             let files_in_batch = pending.len() as u64;
-            commit_prepared_batch(pending, batch_db, batch_embedder).await;
+            commit_prepared_batch(
+                pending,
+                batch_db,
+                batch_embedder,
+                Some(batch_ignore_checkers),
+            )
+            .await;
             batch_pb.inc(files_in_batch);
         }
     });
@@ -403,7 +419,11 @@ pub async fn run_with_components(
 
     // 6. Start async Watcher (tokio::sync::mpsc — never blocks Tokio worker threads!)
     let (tx, mut rx) = mpsc::channel::<DebounceEventResult>(1024);
-    let mut debouncer = watcher::watch(&config.watch.paths, tx, config.watch.debounce_ms)?;
+    let debouncer = Arc::new(Mutex::new(watcher::watch(
+        &config.watch.paths,
+        tx,
+        config.watch.debounce_ms,
+    )?));
     println!("Watching {:?}", config.watch.paths);
 
     // 7. Main Event Loop
@@ -446,6 +466,7 @@ pub async fn run_with_components(
                                 embedder.clone(),
                                 plugin_warned.clone(),
                                 canonical_watch_roots.clone(),
+                                Some(ignore_checkers.clone()),
                             );
                         }
 
@@ -464,7 +485,7 @@ pub async fn run_with_components(
                                 .and_then(|n| n.to_str())
                                 .is_some_and(|n| n == ".gitignore" || n == ".contextignore")
                             {
-                                ignore_checkers = Arc::new(
+                                let new_checkers: Arc<Vec<IgnoreChecker>> = Arc::new(
                                     config
                                         .watch
                                         .paths
@@ -472,6 +493,22 @@ pub async fn run_with_components(
                                         .map(|p| IgnoreChecker::new(p))
                                         .collect(),
                                 );
+                                {
+                                    let mut guard = ignore_checkers
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    *guard = new_checkers.clone();
+                                }
+                                let prune_db = db.clone();
+                                let prune_roots = canonical_watch_roots.clone();
+                                tokio::spawn(async move {
+                                    prune_newly_ignored_files(
+                                        prune_db,
+                                        prune_roots,
+                                        new_checkers,
+                                    )
+                                    .await;
+                                });
                             }
 
                             if !path.exists() {
@@ -484,13 +521,18 @@ pub async fn run_with_components(
                                     embedder.clone(),
                                     plugin_warned.clone(),
                                     canonical_watch_roots.clone(),
+                                    Some(ignore_checkers.clone()),
                                 );
                                 continue;
                             }
 
                             let is_dir = path.is_dir();
+                            let active_checkers = ignore_checkers
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
                             if is_default_excluded(&path, is_dir)
-                                || ignore_checkers.iter().any(|c| c.is_ignored(&path, is_dir))
+                                || active_checkers.iter().any(|c| c.is_ignored(&path, is_dir))
                             {
                                 continue;
                             }
@@ -498,13 +540,25 @@ pub async fn run_with_components(
                             if is_dir {
                                 // Dynamically watch newly created non-ignored directories & scan asynchronously
                                 // so directory traversal never stalls the main watcher event loop.
-                                if let Err(e) = watcher::watch_dir_tree(&mut debouncer, &path) {
-                                    eprintln!("Warning: failed watching new dir {:?}: {}", path, e);
-                                }
+                                let watch_debouncer = debouncer.clone();
+                                let watch_dir = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let mut guard = watch_debouncer
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Err(e) = watcher::watch_dir_tree(&mut guard, &watch_dir)
+                                    {
+                                        eprintln!(
+                                            "Warning: failed watching new dir {:?}: {}",
+                                            watch_dir, e
+                                        );
+                                    }
+                                });
                                 let scan_dir = path.clone();
                                 let scan_roots = canonical_watch_roots.clone();
                                 let scan_excluded = excluded.clone();
-                                let scan_checkers = ignore_checkers.clone();
+                                let scan_checkers = active_checkers;
+                                let scan_checkers_lock = ignore_checkers.clone();
                                 let scan_coord = coordinator.clone();
                                 let scan_sem = semaphore.clone();
                                 let scan_cfg = config.clone();
@@ -572,6 +626,7 @@ pub async fn run_with_components(
                                                     scan_emb.clone(),
                                                     scan_warned.clone(),
                                                     scan_roots.clone(),
+                                                    Some(scan_checkers_lock.clone()),
                                                 );
                                             }
                                         }
@@ -595,6 +650,7 @@ pub async fn run_with_components(
                                 embedder.clone(),
                                 plugin_warned.clone(),
                                 canonical_watch_roots.clone(),
+                                Some(ignore_checkers.clone()),
                             );
                         }
                     }
@@ -618,6 +674,7 @@ fn schedule_index_path(
     embedder: Arc<dyn TextEmbedder>,
     plugin_warned: Arc<AtomicBool>,
     watch_roots: Arc<Vec<PathBuf>>,
+    ignore_checkers: Option<Arc<RwLock<Arc<Vec<IgnoreChecker>>>>>,
 ) {
     if !coordinator.try_claim(&path) {
         // Already indexing this path; marked dirty so the in-flight task will re-run it.
@@ -639,6 +696,7 @@ fn schedule_index_path(
                     embedder.clone(),
                     plugin_warned.clone(),
                     watch_roots.as_ref().clone(),
+                    ignore_checkers.clone(),
                 )
                 .await;
             }
@@ -649,6 +707,42 @@ fn schedule_index_path(
             }
         }
     });
+}
+
+async fn prune_newly_ignored_files(
+    db: Database,
+    roots: Arc<Vec<PathBuf>>,
+    ignore_checkers: Arc<Vec<IgnoreChecker>>,
+) {
+    let result = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let indexed_paths = db.list_indexed_paths()?;
+        let mut removed = 0usize;
+        for indexed in indexed_paths {
+            let p = Path::new(&indexed);
+            if !is_under_watch_root(p, &roots) {
+                continue;
+            }
+            if (is_default_excluded(p, false)
+                || ignore_checkers.iter().any(|c| c.is_ignored(p, false)))
+                && db.delete_file_by_path(&indexed)?
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    })
+    .await;
+    match result {
+        Ok(Ok(count)) if count > 0 => {
+            println!(
+                "Pruned {} newly ignored file(s) after ignore-rule reload.",
+                count
+            );
+        }
+        Ok(Err(err)) => eprintln!("Failed to prune newly ignored files: {}", err),
+        Err(err) => eprintln!("Failed to prune newly ignored files: {}", err),
+        _ => {}
+    }
 }
 
 async fn prune_indexed_path_and_children(db: &Database, path: &Path) {
@@ -743,7 +837,7 @@ pub async fn index_file(
         .iter()
         .map(|root| fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root)))
         .collect();
-    index_file_with_roots(path, config, db, embedder, plugin_warned, watch_roots).await;
+    index_file_with_roots(path, config, db, embedder, plugin_warned, watch_roots, None).await;
 }
 
 struct PreparedFile {
@@ -777,11 +871,12 @@ async fn index_file_with_roots(
     embedder: Arc<dyn TextEmbedder>,
     plugin_warned: Arc<AtomicBool>,
     watch_roots: Vec<PathBuf>,
+    ignore_checkers: Option<Arc<RwLock<Arc<Vec<IgnoreChecker>>>>>,
 ) {
     if let Some(prepared) =
         prepare_file_for_indexing(path, config, db.clone(), plugin_warned, watch_roots).await
     {
-        commit_prepared_batch(vec![prepared], db, embedder).await;
+        commit_prepared_batch(vec![prepared], db, embedder, ignore_checkers).await;
     }
 }
 
@@ -1028,6 +1123,7 @@ async fn commit_prepared_batch(
     batch: Vec<PreparedFile>,
     db: Database,
     embedder: Arc<dyn TextEmbedder>,
+    ignore_checkers: Option<Arc<RwLock<Arc<Vec<IgnoreChecker>>>>>,
 ) {
     if batch.is_empty() {
         return;
@@ -1092,6 +1188,20 @@ async fn commit_prepared_batch(
                     metadata: merged_meta.get(idx).map(|s| s.as_str()),
                 })
                 .collect();
+
+            // Hold the read lock across the ignore check and DB write so a concurrent
+            // ignore-rule reload cannot race with this commit and leave a newly ignored row.
+            let guard = ignore_checkers
+                .as_ref()
+                .map(|lock| lock.read().unwrap_or_else(|e| e.into_inner()));
+            if let Some(ref checkers) = guard {
+                if is_default_excluded(&file.path, false)
+                    || checkers.iter().any(|c| c.is_ignored(&file.path, false))
+                {
+                    let _ = db.delete_file_by_path(&file.path_str);
+                    continue;
+                }
+            }
 
             match db.index_file_chunks(
                 &file.path_str,
@@ -1286,5 +1396,85 @@ mod tests {
             .search_chunks_fts("initial", &crate::storage::db::SearchOptions::default())
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_reload_ignore_prunes_newly_ignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = fs::canonicalize(dir.path()).unwrap();
+        let keep_path = watch_dir.join("keep.rs");
+        let ignore_path = watch_dir.join("secret.log");
+        fs::write(&keep_path, "pub fn keep_me() {}\n").unwrap();
+        fs::write(&ignore_path, "sensitive log line\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.watch.paths = vec![watch_dir.clone()];
+        let db = Database::open(watch_dir.join("test.db"), 4, "test-model").unwrap();
+        let embedder = Arc::new(ToggleEmbedder {
+            fail: AtomicBool::new(false),
+        });
+        let cfg = Arc::new(cfg);
+        let warned = Arc::new(AtomicBool::new(false));
+
+        index_file(
+            keep_path.clone(),
+            cfg.clone(),
+            db.clone(),
+            embedder.clone(),
+            warned.clone(),
+        )
+        .await;
+        index_file(ignore_path.clone(), cfg, db.clone(), embedder, warned).await;
+        assert_eq!(db.get_stats().unwrap().file_count, 2);
+
+        fs::write(watch_dir.join(".gitignore"), "*.log\n").unwrap();
+        let checkers = Arc::new(vec![IgnoreChecker::new(&watch_dir)]);
+        let roots = Arc::new(vec![watch_dir.clone()]);
+
+        prune_newly_ignored_files(db.clone(), roots, checkers).await;
+
+        let remaining = db.list_indexed_paths().unwrap();
+        assert_eq!(remaining, vec![keep_path.to_string_lossy().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_commit_rechecks_reloaded_ignore_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = fs::canonicalize(dir.path()).unwrap();
+        let file_path = watch_dir.join("secret.log");
+        fs::write(&file_path, "in-flight secret payload\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.watch.paths = vec![watch_dir.clone()];
+        let db = Database::open(watch_dir.join("test.db"), 4, "test-model").unwrap();
+        let embedder = Arc::new(ToggleEmbedder {
+            fail: AtomicBool::new(false),
+        });
+        let cfg = Arc::new(cfg);
+        let warned = Arc::new(AtomicBool::new(false));
+        let ignore_checkers = Arc::new(RwLock::new(Arc::new(vec![IgnoreChecker::new(&watch_dir)])));
+
+        // Prepare the file before any .gitignore rule exists.
+        let prepared = prepare_file_for_indexing(
+            file_path.clone(),
+            cfg,
+            db.clone(),
+            warned,
+            vec![watch_dir.clone()],
+        )
+        .await
+        .expect("file should be prepared before ignore rule is added");
+
+        // Reload ignore rules so the file is now ignored while the prepared batch is in flight.
+        fs::write(watch_dir.join(".gitignore"), "*.log\n").unwrap();
+        {
+            let mut guard = ignore_checkers.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Arc::new(vec![IgnoreChecker::new(&watch_dir)]);
+        }
+
+        // Committing the stale in-flight PreparedFile must skip indexing it.
+        commit_prepared_batch(vec![prepared], db.clone(), embedder, Some(ignore_checkers)).await;
+
+        assert!(db.list_indexed_paths().unwrap().is_empty());
     }
 }

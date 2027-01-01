@@ -99,13 +99,13 @@ fn open_beneath(root: &Path, relative: &Path) -> Result<File> {
     }
 
     let root_name = cstring(root.as_os_str())?;
-    // SAFETY: `root_name` is a valid NUL-terminated path. The root itself is an
-    // explicitly configured watch directory (which may live under a symlink like
-    // `/tmp` -> `/private/tmp` on macOS); every component beneath it uses O_NOFOLLOW.
+    // SAFETY: `root_name` is a valid NUL-terminated path. Callers canonicalize
+    // watch roots up front; O_NOFOLLOW rejects symlink alias roots that were
+    // retargeted after initialization, and every component beneath uses O_NOFOLLOW.
     let root_fd = unsafe {
         libc::open(
             root_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if root_fd < 0 {
@@ -237,6 +237,35 @@ mod tests {
         symlink(&target, &selected_path).unwrap();
 
         assert!(open_file_under_roots(&selected_path, &[root.path().to_path_buf()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_retargeted_symlink_alias_root() {
+        use std::os::unix::fs::symlink;
+
+        let container = tempfile::tempdir().unwrap();
+        let authorized_target = container.path().join("authorized");
+        let outside_target = container.path().join("outside");
+        std::fs::create_dir(&authorized_target).unwrap();
+        std::fs::create_dir(&outside_target).unwrap();
+        std::fs::write(authorized_target.join("ok.txt"), "inside").unwrap();
+        std::fs::write(outside_target.join("secret.txt"), "outside secret").unwrap();
+
+        let alias_root = container.path().join("alias_root");
+        symlink(&authorized_target, &alias_root).unwrap();
+
+        // Retarget the symlink alias to a directory outside the authorized target.
+        std::fs::remove_file(&alias_root).unwrap();
+        symlink(&outside_target, &alias_root).unwrap();
+
+        let via_alias = alias_root.join("secret.txt");
+        let canonical_authorized = std::fs::canonicalize(&authorized_target).unwrap();
+
+        // Direct open with the symlink alias root must refuse to follow the symlink.
+        assert!(open_file_under_roots(&via_alias, std::slice::from_ref(&alias_root)).is_err());
+        // Open validated against the canonical authorized root must reject the alias path.
+        assert!(open_file_under_roots(&via_alias, &[canonical_authorized]).is_err());
     }
 
     #[cfg(windows)]

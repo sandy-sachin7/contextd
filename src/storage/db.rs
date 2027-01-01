@@ -367,15 +367,11 @@ impl Database {
     /// Scope this database handle to the given watch roots so search queries cannot
     /// leak chunks from other workspaces and context-line reads cannot escape roots.
     pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        let mut normalized = Vec::with_capacity(roots.len() * 2);
+        let mut normalized = Vec::with_capacity(roots.len());
         for root in roots {
-            if let Ok(canon) = std::fs::canonicalize(&root) {
-                if !normalized.contains(&canon) {
-                    normalized.push(canon);
-                }
-            }
-            if !normalized.contains(&root) {
-                normalized.push(root);
+            let resolved = std::fs::canonicalize(&root).unwrap_or(root);
+            if !normalized.contains(&resolved) {
+                normalized.push(resolved);
             }
         }
         self.allowed_roots = Arc::new(normalized);
