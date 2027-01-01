@@ -5,6 +5,15 @@ All notable changes to `contextd` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.0] - 2027-01-02
+
+### Security
+- **Canonical `RootedPath` & `O_NOFOLLOW` Enforcement (`src/indexer/safe_read.rs`, `src/storage/db.rs`)**: Enforced `RootedPath` `safe_read` on context lines, workspace DB isolation, canonical-only authorized root storage, and `O_NOFOLLOW` on Unix `root_fd` opens to block symlink-alias root retargeting escapes.
+
+### Added & Fixed
+- **Polyglot AST Chunking & ONNX Resource Caps**: Added polyglot AST chunking parity with symbol metadata and ONNX thread/arena caps.
+- **Race-Free Ignore Reload & Off-Loop Watching (`src/daemon.rs`)**: Serialized `.gitignore`/`.contextignore` reloads and pruning against in-flight commits via `RwLock`, and moved recursive `watch_dir_tree` registration off the async event loop.
+
 ## [4.3.0] - 2026-11-28
 
 ### Added
