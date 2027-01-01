@@ -522,7 +522,15 @@ debounce_ms = 123
         assert_eq!(config.server.host, expected_server.host);
         assert_eq!(config.server.port, expected_server.port);
         assert_eq!(config.server.auth_token, expected_server.auth_token);
-        assert_eq!(config.storage.db_path, expected_storage.db_path);
+        let legacy_default = expand_tilde(&default_db_path());
+        let expected_db_path =
+            if expected_storage.db_path == legacy_default && !legacy_default.exists() {
+                workspace_db_path(&config.watch.paths)
+            } else {
+                expected_storage.db_path.clone()
+            };
+        assert_ne!(config.storage.db_path, PathBuf::from("attacker.db"));
+        assert_eq!(config.storage.db_path, expected_db_path);
         assert_eq!(config.storage.model_path, expected_storage.model_path);
         assert_eq!(config.storage.model_type, expected_storage.model_type);
 
